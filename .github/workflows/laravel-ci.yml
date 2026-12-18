@@ -102,7 +102,8 @@ on:
       parallel-processes:
         description: >-
           Worker count for `parallel: true`, an integer 1-16. Default '' means
-          the runner's `nproc` (4 on ubuntu-latest today). Ignored unless
+          the runner's `nproc`: 2 on ubuntu-latest for a private repo, 4 for a
+          public one (PT's first parallel run used 2). Ignored unless
           parallel is true. Anything else fails the step with an error.
         type: string
         default: ''
