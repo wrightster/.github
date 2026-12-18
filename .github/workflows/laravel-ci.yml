@@ -22,6 +22,16 @@ name: laravel-ci
 # callers reference @main: a caller that passes nothing must run exactly the
 # pipeline it ran before the input landed, or one commit reddens sixteen repos.
 #
+# Two things run for every app without an input, and neither is a gate
+# (IT-INFRA-0176). The app test steps pass --log-junit, which adds a file and
+# changes no test's result; the `Summarise test timings` step turns that file
+# into totals and the 20 slowest tests on the run page, and it is
+# continue-on-error with every failure path exiting 0, so it cannot change a
+# run's conclusion. And on the mysql service, `Prepare the test database` turns
+# off per-commit fsync (innodb_flush_log_at_trx_commit=2, sync_binlog=0): a
+# throwaway database has no durability to lose, and the settings change speed,
+# never a result.
+#
 # Passing secrets: a caller that uses `extra-checkouts` passes
 # `caller_secrets: ${{ toJSON(secrets) }}`, and the checkout step resolves each
 # entry's `secret` name against that JSON at run time. The names cannot be
@@ -71,6 +81,31 @@ on:
           Pest would retire this input.
         type: string
         default: pest
+      parallel:
+        description: >-
+          Run the suite with `php artisan test --parallel` (paratest) instead of
+          the test-runner's own binary. Default false, which runs exactly the
+          serial command as before. One step serves both runners, because
+          `artisan test` picks Pest when Pest is installed. The app needs
+          brianium/paratest as a dev dependency and nunomaduro/collision (which
+          provides `artisan test`); the step checks both and fails closed,
+          naming the missing piece. Laravel creates one database per worker,
+          named `<DB_DATABASE>_test_<N>`; root on this workflow's mysql/pgsql
+          service can create them. The suite must be parallel-safe FIRST: no
+          shared files, no shared cache keys, no test that leans on another's
+          leftovers. PT (bcl-project-tracker) is the first caller, after
+          APP-PT-0070 made its suite parallel-safe (the worked example). No
+          Pest caller has used it yet: the first one should expect to verify
+          it. Not supported with package-mode. IT-INFRA-0176.
+        type: boolean
+        default: false
+      parallel-processes:
+        description: >-
+          Worker count for `parallel: true`, an integer 1-16. Default '' means
+          the runner's `nproc` (4 on ubuntu-latest today). Ignored unless
+          parallel is true. Anything else fails the step with an error.
+        type: string
+        default: ''
       pint-blocking:
         description: >-
           Whether a Pint violation fails the run. Default true, and it stays
@@ -480,6 +515,16 @@ jobs:
             if ($driver === "mysql") {
               $pdo = new PDO("mysql:host=127.0.0.1;port={$port}", $user, $pass);
               $pdo->exec("CREATE DATABASE IF NOT EXISTS `" . $name . "`");
+              // Cheaper commits (IT-INFRA-0176): a throwaway CI database has no
+              // durability to lose, and these change only speed, never a
+              // result. Set here because a service container cannot take mysqld
+              // flags. Both are dynamic. A failure throws and fails the step:
+              // it would mean the service is not the mysql:8 this file starts.
+              $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+              $pdo->exec("SET GLOBAL innodb_flush_log_at_trx_commit = 2");
+              $pdo->exec("SET GLOBAL sync_binlog = 0");
+              $row = $pdo->query("SELECT @@GLOBAL.innodb_flush_log_at_trx_commit AS f, @@GLOBAL.sync_binlog AS s")->fetch(PDO::FETCH_ASSOC);
+              echo "innodb_flush_log_at_trx_commit = {$row["f"]}, sync_binlog = {$row["s"]}\n";
             } else {
               $pdo = new PDO("pgsql:host=127.0.0.1;port={$port};dbname=postgres", $user, $pass);
               $exists = $pdo->query("SELECT 1 FROM pg_database WHERE datname = " . $pdo->quote($name))->fetchColumn();
@@ -520,17 +565,117 @@ jobs:
           npm ci
           npm run build
 
+      # Both app test steps write a JUnit log for the summary step below. The
+      # flag adds a file and changes no test's result, which is why it is on
+      # for every caller rather than behind an input (IT-INFRA-0176).
       - name: Run tests (Pest)
-        if: ${{ ! inputs.package-mode && inputs.test-runner == 'pest' }}
-        run: vendor/bin/pest --compact
+        if: ${{ ! inputs.package-mode && ! inputs.parallel && inputs.test-runner == 'pest' }}
+        run: vendor/bin/pest --compact --log-junit "$RUNNER_TEMP/junit.xml"
 
       - name: Run tests (PHPUnit)
-        if: ${{ ! inputs.package-mode && inputs.test-runner == 'phpunit' }}
-        run: vendor/bin/phpunit
+        if: ${{ ! inputs.package-mode && ! inputs.parallel && inputs.test-runner == 'phpunit' }}
+        run: vendor/bin/phpunit --log-junit "$RUNNER_TEMP/junit.xml"
+
+      - name: Run tests (parallel)
+        # Replaces the two steps above for a caller that sets parallel: true.
+        # Every precondition fails closed with the fix named, because a
+        # parallel run that quietly fell back to serial would look like a
+        # speed-up that never happened.
+        if: ${{ inputs.parallel }}
+        env:
+          PACKAGE_MODE: ${{ inputs.package-mode }}
+          PARALLEL_PROCESSES: ${{ inputs.parallel-processes }}
+        run: |
+          set -euo pipefail
+
+          if [ "$PACKAGE_MODE" = 'true' ]; then
+            echo "::error::parallel: true is not supported with package-mode: true. Leave parallel off for libraries."
+            exit 1
+          fi
+
+          if [ -z "$PARALLEL_PROCESSES" ]; then
+            n=$(nproc)
+          else
+            n=$PARALLEL_PROCESSES
+          fi
+          if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 16 ]; then
+            echo "::error::parallel-processes must be an integer from 1 to 16 (or '' for nproc); got '$n'."
+            exit 1
+          fi
+
+          if [ ! -x vendor/bin/paratest ]; then
+            echo "::error::parallel: true needs paratest, and vendor/bin/paratest is missing. Add brianium/paratest as a dev dependency (composer require --dev brianium/paratest)."
+            exit 1
+          fi
+          # Captured first, not piped into grep -q: under pipefail an early
+          # grep exit can SIGPIPE artisan and read as "no test command".
+          commands=$(php artisan list --raw)
+          if ! grep -qE '^test[[:space:]]' <<< "$commands"; then
+            echo "::error::parallel: true runs \`php artisan test\`, and this app has no test command. nunomaduro/collision provides \`artisan test\`: add it as a dev dependency."
+            exit 1
+          fi
+
+          echo "Running the suite in parallel with $n processes."
+          echo "CI_TEST_PROCESSES=$n" >> "$GITHUB_ENV"
+          php artisan test --parallel --processes="$n" --log-junit "$RUNNER_TEMP/junit.xml"
 
       - name: Run tests (Pest)
-        if: ${{ inputs.package-mode }}
+        if: ${{ inputs.package-mode && ! inputs.parallel }}
         run: composer test
+
+      - name: Summarise test timings
+        # Totals and the 20 slowest tests, on the run page, for every app run,
+        # so a new slow test shows up on the run that adds it. It can never
+        # change the job's result: continue-on-error, and every failure path
+        # exits 0. always(), so a red suite still gets its table. No artifact
+        # upload: the summary is the product. IT-INFRA-0176.
+        if: ${{ always() && ! inputs.package-mode }}
+        continue-on-error: true
+        env:
+          JUNIT: ${{ runner.temp }}/junit.xml
+          PARALLEL: ${{ inputs.parallel }}
+        run: |
+          if [ "$PARALLEL" = 'true' ] && [ -n "${CI_TEST_PROCESSES:-}" ]; then
+            export CI_MODE="parallel ($CI_TEST_PROCESSES processes)"
+          else
+            export CI_MODE=serial
+          fi
+          php -r '
+            $file = getenv("JUNIT");
+            $xml = is_readable($file) ? @simplexml_load_file($file) : false;
+            if ($xml === false) {
+              $line = "No JUnit log: the suite did not get far enough to write one.";
+              echo $line, "\n";
+              file_put_contents(getenv("GITHUB_STEP_SUMMARY"), "### Test timings\n\n{$line}\n", FILE_APPEND);
+              exit(0);
+            }
+            $cases = [];
+            $t = ["tests" => 0, "failures" => 0, "errors" => 0, "skipped" => 0];
+            foreach ($xml->xpath("//testcase") as $c) {
+              $t["tests"]++;
+              if (isset($c->failure)) { $t["failures"]++; }
+              if (isset($c->error)) { $t["errors"]++; }
+              if (isset($c->skipped)) { $t["skipped"]++; }
+              $class = (string) $c["class"];
+              $name = ($class !== "" ? $class : (string) $c["file"]) . "::" . (string) $c["name"];
+              $cases[] = [(float) $c["time"], $name];
+            }
+            $total = array_sum(array_column($cases, 0));
+            usort($cases, fn ($a, $b) => $b[0] <=> $a[0]);
+            $slow = array_slice($cases, 0, 20);
+            $head = sprintf("%d tests, %d failures, %d errors, %d skipped, %.2f s in total (%s)",
+              $t["tests"], $t["failures"], $t["errors"], $t["skipped"], $total, getenv("CI_MODE"));
+            $md = "### Test timings\n\n{$head}\n\n";
+            if ($slow) {
+              $md .= "| Seconds | Test |\n|---:|---|\n";
+              foreach ($slow as [$s, $n]) {
+                $md .= sprintf("| %.2f | %s |\n", $s, str_replace("|", "\\|", $n));
+              }
+            }
+            echo $head, "\n";
+            foreach ($slow as [$s, $n]) { printf("%8.2f  %s\n", $s, $n); }
+            file_put_contents(getenv("GITHUB_STEP_SUMMARY"), $md, FILE_APPEND);
+          ' || echo "The timing summary could not be written; the run's result is unaffected."
 
       - name: Audit Composer dependencies for advisories
         # `--abandoned=report`, and it is a correction rather than a relaxation.
